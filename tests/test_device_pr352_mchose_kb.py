@@ -62,7 +62,7 @@ class FakeKeyboard:
         return self.answers.pop(0) if self.answers else []
 
 
-def entries(vid=0x41E4, pid=0x2001):
+def entries(vid=0x41E4, pid=0x2001, product="MCHOSE 2.4G Wireless"):
     shape = [(0, 0x0001, 0x0006),
              (1, 0x0001, 0x0006),
              (1, 0xFF02, 0x0002),      # the command collection
@@ -71,7 +71,7 @@ def entries(vid=0x41E4, pid=0x2001):
     return [{"vendor_id": vid, "product_id": pid, "interface_number": i,
              "usage_page": p, "usage": u,
              "path": b"kb-%d-%04x-%02x" % (i, p, u),
-             "product_string": "MCHOSE 2.4G Wireless"}
+             "product_string": product}
             for i, p, u in shape]
 
 
@@ -226,6 +226,64 @@ class PollTest(unittest.TestCase):
                 self.assertEqual(fake.reads, 0)
                 self.assertTrue(fake.closed)
                 self.assertTrue(any("write refused/short" in line for line in diag))
+
+    def test_vgn_v98pro_v3_reads_level_and_charging(self):
+        ents = entries(vid=0x258A, pid=0x024F, product="VGN V98Pro V3 2.4G Dongle")
+        for flags, exp_charging, exp_known in ((0x00, False, True),
+                                               (0x01, False, True),
+                                               (0x10, True, True),
+                                               (0x20, False, False)):
+            with self.subTest(flags=flags):
+                fake = FakeKeyboard([reply(0x63, flags)])
+                out, _ = self.poll(fake, ents)
+                self.assertEqual([(s.key, s.name, s.level, s.charging, s.charging_known,
+                                   s.online, s.source, s.kind) for s in out],
+                                 [("mchose_kb:258a024f", "VGN V98Pro V3", 99,
+                                   exp_charging, exp_known, True, "mchose_kb", "keyboard")])
+                self.assertEqual(fake.sent, [(CMD_PATH, K.REQUEST)])
+
+    def test_vgn_v98pro_v3_requires_exact_product_and_20_byte_output(self):
+        wrong_prod = entries(vid=0x258A, pid=0x024F, product="Other Dongle")
+        fake = FakeKeyboard([reply(0x50, 0x00)])
+        out, _ = self.poll(fake, wrong_prod)
+        self.assertEqual(out, [])
+        self.assertEqual(fake.sent, [])
+
+        ents = entries(vid=0x258A, pid=0x024F, product="VGN V98Pro V3 2.4G Dongle")
+        orig_len = K.output_length
+        try:
+            K.output_length = lambda _path: 17
+            fake = FakeKeyboard([reply(0x50, 0x00)])
+            out, diag = self.poll(fake, ents)
+            self.assertEqual(fake.sent, [])
+            self.assertEqual([(s.key, s.level, s.online) for s in out],
+                             [("mchose_kb:258a024f", None, False)])
+            self.assertTrue(any("!= 20; skipped" in line for line in diag))
+        finally:
+            K.output_length = orig_len
+
+    def test_vgn_v98pro_v3_keeps_last_level_when_asleep_and_drops_when_unplugged(self):
+        ents = entries(vid=0x258A, pid=0x024F, product="VGN V98Pro V3 2.4G Dongle")
+        K.hidlist = types.SimpleNamespace(
+            enumerate=lambda vid=0: [e for e in ents if e["vendor_id"] == vid])
+        p = K.MchoseKbProvider()
+        K.hid = types.SimpleNamespace(device=lambda: FakeKeyboard([reply(0x4B, 0x00)]))
+        out = p.poll()
+        self.assertEqual([(s.key, s.level, s.online) for s in out],
+                         [("mchose_kb:258a024f", 75, True)])
+
+        # Device goes silent or I/O raises OSError mid-poll while dongle stays present.
+        class Vanished(FakeKeyboard):
+            def write(self, data):
+                raise OSError("device disconnected")
+        K.hid = types.SimpleNamespace(device=lambda: Vanished())
+        out = p.poll()
+        self.assertEqual([(s.key, s.name, s.level, s.online) for s in out],
+                         [("mchose_kb:258a024f", "VGN V98Pro V3", 75, False)])
+
+        # Dongle unplugged: nothing returned.
+        K.hidlist = types.SimpleNamespace(enumerate=lambda vid=0: [])
+        self.assertEqual(p.poll(), [])
 
 
 if __name__ == "__main__":

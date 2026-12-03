@@ -566,7 +566,7 @@ the receiver and its docs were supplied by the [#430](https://github.com/HeyOkay
 reporter. **Confirmed on hardware** in #430: the receiver's power reply read
 **63%**, matching the mouse. Charging is not decoded.
 
-### MCHOSE K87 / G98 Pro
+### MCHOSE K87 / G98 Pro and VGN V98Pro V3
 
 MCHOSE's web driver (M HUB) defines a 19-byte getBattery template and appends
 its additive checksum, producing this complete 20-byte output report:
@@ -589,6 +589,14 @@ flags `0x10` on the charging cable, so the high nibble is the charge state: the
 K87's `0x01` while full and off the cable stays a full status and never shows a
 ring. Level and charging confirmed in
 [#378](https://github.com/HeyOkay/HaloBattery/issues/378).
+
+The **VGN V98Pro V3** 2.4 GHz receiver (`258A:024F`, product string
+`VGN V98Pro V3 2.4G Dongle`) publishes the same `ff02:0002` collection on
+interface 1 with single report ID `0x13` and 20-byte input/output reports, and
+uses this identical `13 4A 01 ... 5E` query and reply layout (documented in
+`wushuai0802/myfinder-device-battery` #190 and `Ferris-echo/FerrisPulse` #104).
+Because `0x258A` and `0x024F` are shared across unrelated hardware, the reader
+also requires the exact product string and a 20-byte output report length.
 
 ### MCHOSE A5 Pro Max
 

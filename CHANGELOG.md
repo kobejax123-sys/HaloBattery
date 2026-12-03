@@ -6,6 +6,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- VGN V98Pro V3 on its 2.4 GHz receiver (`258A:024F`, `VGN V98Pro V3 2.4G Dongle`):
+  read the battery level and charging state over `ff02:0002` using the 20-byte
+  `13 4A 01` exchange, gated on the receiver's product string and 20-byte output
+  report length.
+
 ### Fixed
 
 - AULA F99 on its 2.4 GHz receiver (`3554:FA09`): the receiver's `ff02:0002`
