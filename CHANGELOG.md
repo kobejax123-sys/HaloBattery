@@ -6,6 +6,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- AULA F99 on its 2.4 GHz receiver (`3554:FA09`): the receiver's `ff02:0002`
+  collection declares report ID `0x13` and 20-byte reports, not the 17-byte
+  report-`0x08` frame the other keyboards of that id use. The level and the
+  cable charging state are now read with the AULA `13 4A` exchange from
+  aula-f87-control's `docs/PROTOCOL.md`, instead of every poll failing with
+  Windows error 87 and hiding the device. The 17-byte path is unchanged when
+  the collection reports 17 or an unknown output length.
+
 ## [1.18.0] - 2026-11-27
 
 ### Added

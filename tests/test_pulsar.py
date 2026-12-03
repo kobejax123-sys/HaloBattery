@@ -93,6 +93,10 @@ F75_SHAPE = [
     (1, 0xFF02, 0x0002),
 ]
 
+# the AULA F99's receiver (3554:fa09): the same collections, but its ff02:0002
+# collection declares report ID 0x13 and 20-byte reports instead of report 0x08
+AULA_F99_SHAPE = list(F75_SHAPE)
+
 # the Hitscan Hyperlight receiver (3770:0200) as #105's diagnostics list its collections
 HITSCAN_SHAPE = [
     (1, 0xFF04, 0x0002),
@@ -120,6 +124,20 @@ def reply(level, power=0, mv=0, command=0x04, header=0x08,
     frame += [0x00] * 6
     assert len(frame) == 17 - 1
     ck = ((0x55 - sum(frame)) & 0xFF)
+    if break_checksum:
+        ck ^= 0xFF
+    return bytes(frame + [ck])
+
+
+def aula_reply(level, state=0x01, marker=0x01, length=0x02, break_checksum=False):
+    """A 20-byte AULA report-0x13 reply: 13 4A 01 00 02 <level> <state> ... <sum>.
+
+    Independent of the provider's constants: the wire values are the ones in
+    aula-f87-control 0.5.3 docs/PROTOCOL.md, and the sum is bytes 0..18 mod 256.
+    """
+    frame = [0x13, 0x4A, marker, 0x00, length, level, state] + [0x00] * 12
+    assert len(frame) == 19
+    ck = sum(frame) & 0xFF
     if break_checksum:
         ck ^= 0xFF
     return bytes(frame + [ck])
@@ -325,6 +343,94 @@ class PulsarTest(unittest.TestCase):
         self.assertEqual(1, len(kept))
         self.assertEqual("keyboard", kept[0].kind)
         self.assertTrue(any("keeping 64%" in line for line in provider.diagnostics()))
+
+    def test_the_aula_f99_uses_report_0x13_when_its_output_report_is_20_bytes(self):
+        # the F99's receiver declares a single report ID 0x13 with 19 data
+        # bytes, so the family's report-0x08 17-byte frame is refused (error 87)
+        bus = self.one_receiver(vid=0x3554, pid=0xFA09, replies=[aula_reply(100)],
+                                shape=AULA_F99_SHAPE,
+                                lengths={(0xFF02, 0x0002): 20})
+        provider = P.PulsarProvider()
+        found = provider.poll()
+        self.assertEqual(1, len(found))
+        d = found[0]
+        self.assertEqual("pulsar:3554fa09", d.key)
+        self.assertEqual("Compx 2.4 GHz keyboard", d.name)
+        self.assertEqual(100, d.level)
+        self.assertFalse(d.charging)
+        self.assertTrue(d.charging_known)
+        self.assertEqual("keyboard", d.kind)
+        self.assertEqual([(0xFF02, 0x0002)], bus.written())
+        sent = next(c.sent[0] for c in bus.cols if c.sent)
+        self.assertEqual(20, len(sent))
+        self.assertEqual([0x13, 0x4A] + [0x00] * 17 + [0x5D], sent)
+        self.assertTrue(any("report-0x13" in line for line in provider.diagnostics()))
+
+    def test_the_aula_f99_on_the_cable_is_charging(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09, replies=[aula_reply(100, 0x10)],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        d = P.PulsarProvider().poll()[0]
+        self.assertEqual(100, d.level)
+        self.assertTrue(d.charging)
+        self.assertTrue(d.charging_known)
+
+    def test_an_unknown_aula_charge_state_keeps_the_level_but_suppresses_alerts(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09, replies=[aula_reply(73, 0x05)],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        d = P.PulsarProvider().poll()[0]
+        self.assertEqual(73, d.level)
+        self.assertFalse(d.charging)
+        self.assertFalse(d.charging_known)
+
+    def test_a_bad_aula_checksum_is_refused(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09,
+                          replies=[aula_reply(64, break_checksum=True)],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        self.assertEqual([], P.PulsarProvider().poll())
+
+    def test_a_short_aula_reply_is_refused(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09,
+                          replies=[aula_reply(64)[:19]],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        self.assertEqual([], P.PulsarProvider().poll())
+
+    def test_an_out_of_range_aula_level_is_refused(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09, replies=[aula_reply(101)],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        self.assertEqual([], P.PulsarProvider().poll())
+
+    def test_a_17_byte_output_on_the_fa09_receiver_keeps_the_family_frame(self):
+        # the other keyboards of this id (AULA F75, LEOBOG Hi75C Pro) keep the
+        # report-0x08 17-byte exchange; only the 20-byte caps select 0x13
+        bus = self.one_receiver(vid=0x3554, pid=0xFA09, replies=[reply(64)],
+                                shape=F75_SHAPE, lengths={(0xFF02, 0x0002): 17})
+        d = P.PulsarProvider().poll()[0]
+        self.assertEqual(64, d.level)
+        sent = next(c.sent[0] for c in bus.cols if c.sent)
+        self.assertEqual(0x08, sent[0])
+        self.assertEqual(17, len(sent))
+
+    def test_an_aula_f99_that_stops_answering_keeps_its_keyboard_kind(self):
+        self.one_receiver(vid=0x3554, pid=0xFA09, replies=[aula_reply(80)],
+                          shape=AULA_F99_SHAPE, lengths={(0xFF02, 0x0002): 20})
+        provider = P.PulsarProvider()
+        self.assertEqual(80, provider.poll()[0].level)
+        kept = provider.poll()
+        self.assertEqual(1, len(kept))
+        self.assertEqual(80, kept[0].level)
+        self.assertEqual("keyboard", kept[0].kind)
+        self.assertFalse(kept[0].online)
+
+    def test_the_aula_request_and_parse_offsets_are_independent_of_the_wire_bytes(self):
+        self.assertEqual([0x13, 0x4A] + [0x00] * 17 + [0x5D], P.make_aula_request())
+        self.assertEqual((64, False, True), P.parse_aula_power(aula_reply(64)))
+        self.assertEqual((0, False, True), P.parse_aula_power(aula_reply(0)))
+        self.assertEqual((100, True, True), P.parse_aula_power(aula_reply(100, 0x10)))
+        self.assertEqual((64, False, False), P.parse_aula_power(aula_reply(64, 0x05)))
+        self.assertIsNone(P.parse_aula_power(aula_reply(64, marker=0x02)))
+        self.assertIsNone(P.parse_aula_power(aula_reply(64, length=0x03)))
+        self.assertIsNone(P.parse_aula_power(aula_reply(64, break_checksum=True)))
+        self.assertIsNone(P.parse_aula_power(b"\x13\x4a"))
 
     def test_the_r1_pro_max_on_its_cable_is_read(self):
         # the reporter's second report: the wired mouse is 3554:f58c, product string

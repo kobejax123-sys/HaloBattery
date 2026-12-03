@@ -112,6 +112,16 @@ Additional measured CompX IDs: Scyrox 3554:F5F7/F5F6 (#182), ATK A9 SE
 Pulsar X2 V3 Mini uses the Sonix feature protocol from jonkristian/pulsar-x3-python
 (#213). NK NANO 373B:1216 is dispatched separately to atk_bitmouse (#350).
 
+The AULA F99's receiver (3554:fa09) shares the Compx keyboard id but publishes
+the ff02:0002 usage with a single report ID 0x13 and 20-byte reports, not the
+family's report-0x08 17-byte frame. Its exchange is from aula-f87-control 0.5.3,
+docs/PROTOCOL.md (docs.rs source, read 2026-12-03): a 20-byte request
+`13 4A 00 ... <sum>` (sum = bytes 0..18 mod 256) answers
+`13 4A 01 00 02 <level> <state>`; state 0x01 is on battery and 0x10 has the
+cable plugged in (the source notes the cable always reads 100 %). The 20-byte
+output caps select that frame, so the AULA F75 / LEOBOG Hi75C Pro path keeps the
+17-byte frame when its collection reports 17 bytes or an unknown length.
+
 Pulsar's 8K Dongle Gen.2 (3710:5406) is shared by its XS-1 generation, so the mouse is
 asked for its model: command 0x10 in the same frame, which DenzoNL/lamzuctl lists as
 "16 | ReadCIDMID | Read CID/MID" (PROTOCOL.md line 933, commit 3921b2c). The reply
@@ -160,6 +170,29 @@ SONIX_WIRE_LEN = 64
 SONIX_REPORT_LEN = 65          # hidapi report id + the 64-byte USB control payload
 SONIX_BATTERY_COMMAND = (0x08, 0x81, 0x01)
 SONIX_LEVEL_INDEX = 7          # wire byte 6, shifted by hidapi's report-id byte
+
+# The AULA F99's receiver (3554:fa09) shares the Compx keyboard id but its
+# ff02:0002 collection defines a single report ID 0x13 with 19 data bytes, not
+# the family's report-0x08 17-byte frame. Source for this exchange:
+# aula-f87-control 0.5.3, docs/PROTOCOL.md (docs.rs source, read 2026-12-03):
+#   * report ID 0x13, 20 bytes including the id, usage page FF02 / usage 02
+#   * request "13 4A 00 ... <sum>", sum = bytes 0..18 mod 256
+#   * reply "13 4A 01 00 02 <level> <state> ... <sum>"
+#   * level 1..100; state 0x01 on battery, 0x10 with the cable plugged in
+#   * with the cable in the level always reads 100
+# An unknown output-report length stays on the 17-byte frame (AULA F75 /
+# LEOBOG Hi75C Pro); only a collection whose caps say 20 bytes selects this
+# exchange, so the shared product id is not split into two providers.
+AULA_VID_PID = (0x3554, 0xFA09)
+AULA_REPORT_ID = 0x13
+AULA_CMD_BATTERY = 0x4A
+AULA_PAYLOAD_LEN = 20
+AULA_REPLY_MARKER = 0x01
+AULA_LENGTH_INDEX = 4
+AULA_LEVEL_INDEX = 5
+AULA_STATE_INDEX = 6
+AULA_ON_BATTERY = 0x01
+AULA_ON_CABLE = 0x10
 
 
 # vendor id -> product ids
@@ -270,6 +303,45 @@ def make_sonix_request() -> List[int]:
     return [0x00] + wire
 
 
+def aula_checksum(frame) -> int:
+    """The AULA F99 exchange sums bytes 0..18 mod 256 into byte 19."""
+    return sum(frame) & 0xFF
+
+
+def make_aula_request() -> List[int]:
+    """The 20-byte AULA F99 power query: 13 4A and zeros, then the sum."""
+    frame = [AULA_REPORT_ID, AULA_CMD_BATTERY] + [0x00] * (AULA_PAYLOAD_LEN - 3)
+    frame.append(aula_checksum(frame))
+    return frame
+
+
+def parse_aula_power(r) -> Optional[Tuple[int, bool, bool]]:
+    """Level, charging and whether the charge state is known, from an F99 reply.
+
+    The reply carries the level in byte 5 and the state in byte 6 (0x01 on
+    battery, 0x10 with the cable in). An unknown state keeps the level but marks
+    charging unknown so the alert logic can suppress charge-based alerts.
+    """
+    if not r or len(r) < AULA_PAYLOAD_LEN:
+        return None
+    frame = list(r[:AULA_PAYLOAD_LEN])
+    if frame[0] != AULA_REPORT_ID or frame[1] != AULA_CMD_BATTERY:
+        return None
+    if frame[2] != AULA_REPLY_MARKER or frame[AULA_LENGTH_INDEX] != 0x02:
+        return None
+    if frame[AULA_PAYLOAD_LEN - 1] != aula_checksum(frame[:AULA_PAYLOAD_LEN - 1]):
+        return None
+    level = frame[AULA_LEVEL_INDEX]
+    if not 0 <= level <= 100:
+        return None
+    state = frame[AULA_STATE_INDEX]
+    if state == AULA_ON_CABLE:
+        return level, True, True
+    if state == AULA_ON_BATTERY:
+        return level, False, True
+    return level, False, False
+
+
 def parse_sonix_power(response) -> Optional[int]:
     """Battery percentage from a Sonix response; reject missing/bogus values."""
     if not response or len(response) <= SONIX_LEVEL_INDEX:
@@ -291,13 +363,14 @@ class PulsarProvider(Provider):
         self._models: Dict[str, str] = {}
         self._aliases: Dict[str, str] = {}     # cable keys that answered last poll
         self._via_cable: set = set()           # receiver keys last read on the cable
+        self._charging_known: Dict[str, bool] = {}   # keys whose last reading had a charge state
 
     def legacy_key_aliases(self) -> Dict[str, str]:
         """The cable keys this provider used before RECEIVER_OF -> the receiver key it
         now reports them under; only those that answered in the last poll."""
         return dict(self._aliases)
 
-    def _pick(self, infos: List[dict]) -> Optional[dict]:
+    def _pick(self, infos: List[dict], aula: bool = False) -> Optional[dict]:
         """The collection to open.
 
         The ATK/VXE panel of the OpenMouse project opens the collection with usage
@@ -307,27 +380,32 @@ class PulsarProvider(Provider):
         Without it, the first interface-1 collection is used, which is where the
         reference tool reads its replies.
 
-        A collection whose output report cannot carry the 17-byte frame is skipped
-        even when it has the right usage: Windows refuses that write and no reply
+        A collection whose output report cannot carry the frame is skipped even
+        when it has the right usage: Windows refuses that write and no reply
         comes, which is indistinguishable from a device that is off. The length is
         only known when Windows says so, and an unknown length never disqualifies a
         collection. The probe is the same read-only HidP_GetCaps query that
         providers/gwolves.py uses for its feature length, cached per collection path.
         (Spotted by ahmedkhursheed23 in #87, from mouse.xyz's writeFile().)
+
+        `aula` selects the F99's report-0x13 exchange, whose frame is 20 bytes;
+        otherwise the family's 17-byte report-0x08 frame is used.
         """
+        wanted = AULA_PAYLOAD_LEN if aula else PAYLOAD_LEN
         control = [d for d in infos
                    if (d.get("usage_page"), d.get("usage")) == CONTROL_USAGE]
         for d in control + infos:
-            if output_length(d["path"]) in (None, PAYLOAD_LEN):
+            length = output_length(d["path"])
+            if length in (None, wanted):
                 if not control:
                     self._diag.append("  no control collection; using "
                                       f"iface={d.get('interface_number')} "
                                       f"{d.get('usage_page', 0):04x}:{d.get('usage', 0):04x} "
-                                      f"(output={output_length(d['path'])})")
+                                      f"(output={length})")
                 return d
             self._diag.append(f"  {d.get('usage_page', 0):04x}:{d.get('usage', 0):04x} "
-                              f"output={output_length(d['path'])} cannot take a "
-                              f"{PAYLOAD_LEN}-byte frame; skipped")
+                              f"output={length} cannot take a "
+                              f"{wanted}-byte frame; skipped")
         if control:
             return control[0]
         self._diag.append(f"  no interface {CONTROL_INTERFACE} collection; "
@@ -335,7 +413,7 @@ class PulsarProvider(Provider):
         return infos[0] if infos else None
 
     def _query(self, path: bytes, request: Optional[List[int]] = None,
-               accept=parse_power) -> Optional[List[int]]:
+               accept=parse_power, length: int = PAYLOAD_LEN) -> Optional[List[int]]:
         dev = hid.device()
         try:
             dev.open_path(path)
@@ -343,17 +421,17 @@ class PulsarProvider(Provider):
             self._diag.append(f"  open: {e}")
             return None
         try:
-            self._drain(dev)
+            self._drain(dev, length)
             dev.write(request or make_request())
             for attempt in range(READ_ATTEMPTS):
-                r = dev.read(PAYLOAD_LEN, READ_TIMEOUT_MS)
+                r = dev.read(length, READ_TIMEOUT_MS)
                 if not r:
                     break
                 self._diag.append(f"  reply {attempt + 1}: {hexdump(r)}")
                 if accept(r) is not None:
                     return list(r)
                 time.sleep(0.02)
-            what = "power" if accept is parse_power else "model"
+            what = "power" if accept is parse_power or accept is parse_aula_power else "model"
             self._diag.append(f"  no {what} reply (events and short frames are ignored)")
             return None
         except (OSError, IOError, ValueError) as e:
@@ -374,9 +452,9 @@ class PulsarProvider(Provider):
             self._models[key] = f"{model} ({link})" if model else ""
         return self._models[key]
 
-    def _drain(self, dev) -> None:
+    def _drain(self, dev, length: int = PAYLOAD_LEN) -> None:
         for _ in range(4):
-            if not dev.read(PAYLOAD_LEN, FLUSH_TIMEOUT_MS):
+            if not dev.read(length, FLUSH_TIMEOUT_MS):
                 return
 
     def _query_sonix(self, path: bytes) -> Optional[int]:
@@ -458,7 +536,13 @@ class PulsarProvider(Provider):
                 key = f"pulsar:{vid:04x}{pid:04x}"
                 present.add(key)
                 bitmouse = (vid, pid) in atk_bitmouse.PIDS
-                d = atk_bitmouse.pick(mine) if bitmouse else self._pick(mine)
+                # The F99's receiver exposes report ID 0x13 with 20-byte reports;
+                # the other keyboards sharing this id keep the 17-byte frame.
+                aula = (not bitmouse and (vid, pid) == AULA_VID_PID
+                        and any(output_length(d["path"]) == AULA_PAYLOAD_LEN
+                                for d in mine
+                                if (d.get("usage_page"), d.get("usage")) == CONTROL_USAGE))
+                d = atk_bitmouse.pick(mine) if bitmouse else self._pick(mine, aula)
                 if d is None:
                     self._diag.append(f"[Pulsar] pid={vid:04x}:{pid:04x}: no collection "
                                       f"to read among {len(mine)}")
@@ -470,9 +554,17 @@ class PulsarProvider(Provider):
                                   f"iface={d.get('interface_number')} "
                                   f"{d.get('usage_page', 0):04x}:{d.get('usage', 0):04x}"
                                   f" output={output_length(d['path'])}")
+                charging_known = True
                 if bitmouse:
                     reply = None
                     parsed = atk_bitmouse.read_power(d["path"], self._diag)
+                elif aula:
+                    self._diag.append("    AULA report-0x13 exchange (20-byte frame)")
+                    reply = self._query(d["path"], make_aula_request(), parse_aula_power,
+                                        AULA_PAYLOAD_LEN)
+                    parsed = parse_aula_power(reply)
+                    if parsed is not None:
+                        charging_known = parsed[2]
                 else:
                     reply = self._query(d["path"])
                     parsed = parse_power(reply)
@@ -480,8 +572,8 @@ class PulsarProvider(Provider):
                     if not reply:
                         self._diag.append("    no reply (asleep, or the mouse is idle)")
                     continue
-                level, on_cable = parsed
-                mv = voltage_mv(reply)
+                level, on_cable = parsed[0], parsed[1]
+                mv = 0 if aula else voltage_mv(reply)
                 if mv:
                     self._diag.append(f"  {mv} mV")
                 if vid == 0x3710 and pid in MODEL_PIDS:
@@ -497,9 +589,10 @@ class PulsarProvider(Provider):
                 else:
                     self._via_cable.discard(key)
                 self._last[key] = (name, level, on_cable, now, kind)
+                self._charging_known[key] = charging_known
                 found.add(key)
                 out.append(DeviceStatus(key, name, level, on_cable, True, "pulsar",
-                                        kind=kind))
+                                        kind=kind, charging_known=charging_known))
         # A mouse that stopped answering is not necessarily a mouse that went away
         # (idle it stops answering - see the docstring), so its last reading stays
         # greyed out for as long as its receiver is still in the USB tree, however
@@ -519,9 +612,11 @@ class PulsarProvider(Provider):
                                   f"{' (charging)' if charging else ''} greyed "
                                   f"(its receiver is still plugged in)")
                 out.append(DeviceStatus(key, name, level, charging, False, "pulsar",
-                                        kind=kind, wake_on_input=True))
+                                        kind=kind, wake_on_input=True,
+                                        charging_known=self._charging_known.get(key, True)))
             else:
                 del self._last[key]
+                self._charging_known.pop(key, None)
                 self._via_cable.discard(key)
                 self._models.pop(key, None)
         return out
